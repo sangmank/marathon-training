@@ -34,16 +34,25 @@ _SCHEDULER_SYSTEM = """\
 You are a marathon training plan scheduler.
 Given a weekly mileage target and training paces, generate a 7-day workout schedule for ONE week.
 
+Definitions:
+- Hard days: Threshold, Interval, Tempo, Long Run
+- Easy days: Easy run, Rest, Strength (anything that is NOT a Hard day)
+
 Rules:
 1. Place the Long Run on the preferred_long_run_day.
-2. Never schedule two Hard days (Threshold, Interval, Long Run) back-to-back.
-3. Include at least one full Rest day per week.
-4. Distribute Easy runs to fill remaining mileage.
-5. Place Strength sessions on Easy or Rest days, never on Hard days.
+2. CRITICAL — hard-day spacing: there must be AT LEAST 2 easy days between any two Hard days.
+   Example of ILLEGAL schedule: Mon=Easy, Tue=Threshold, Wed=Easy, Thu=Interval (only 1 easy day gap).
+   Example of LEGAL schedule:   Mon=Easy, Tue=Threshold, Wed=Easy, Thu=Easy, Fri=Interval (2 easy days).
+3. If the previous week's tail is provided, apply rule 2 across the week boundary too.
+   Example: if the previous week ended Sun=Long Run, do NOT place a Hard day on Mon or Tue.
+4. Include at least one full Rest day per week.
+5. Distribute Easy runs to fill remaining mileage.
+6. Place Strength sessions on Easy or Rest days, never on Hard days.
 
 Return a JSON array of exactly 7 objects, one per day of the week (starting Monday), with keys:
   date (ISO), day_of_week, workout_type, description, distance_miles, duration_minutes, pace_target, notes
 
+pace_target must always be a string (use "" for Rest days, never null).
 Only return valid JSON array, no markdown fences.
 """
 
@@ -61,10 +70,22 @@ def _generate_week(
     cfg_dict: dict,
     extra_context: str = "",
     audit_feedback: str = "",
+    prev_week_tail: list[DailyWorkout] | None = None,
 ) -> list[DailyWorkout]:
     """Ask the LLM to schedule one week of workouts, retrying on parse/validation errors."""
     days = [(week_start + timedelta(days=i)).isoformat() for i in range(7)]
     day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+    tail_context = ""
+    if prev_week_tail:
+        tail_lines = [
+            f"  {w.day_of_week} {w.date}: {w.workout_type}"
+            for w in prev_week_tail
+        ]
+        tail_context = (
+            "\n- Previous week's final days (respect hard-day spacing across the boundary):\n"
+            + "\n".join(tail_lines)
+        )
 
     base_user_msg = (
         f"Week {week_num} schedule:\n"
@@ -73,7 +94,8 @@ def _generate_week(
         f"- Training paces: {json.dumps(paces)}\n"
         f"- Preferred long run day: {cfg_dict['preferred_long_run_day']}\n"
         f"- Max weekly hours: {cfg_dict['weekly_max_total_hours']}\n"
-        f"- Dates: {list(zip(day_names, days))}\n\n"
+        f"- Dates: {list(zip(day_names, days))}"
+        f"{tail_context}\n\n"
         f"Generate the 7-day schedule."
     )
 
@@ -164,6 +186,7 @@ def detailed_scheduler(state: GraphState) -> GraphState:
         extra_context = state.agent_documents.build_context_block("detailed_scheduler")
 
     all_workouts: list[DailyWorkout] = []
+    prev_week_tail: list[DailyWorkout] = []
 
     for week_idx in range(weeks):
         week_start = cfg.plan_start_date + timedelta(weeks=week_idx)
@@ -183,8 +206,10 @@ def detailed_scheduler(state: GraphState) -> GraphState:
             cfg_dict=cfg_dict,
             extra_context=extra_context,
             audit_feedback=audit_feedback,
+            prev_week_tail=prev_week_tail,
         )
         all_workouts.extend(week_workouts)
+        prev_week_tail = week_workouts[-2:]  # last 2 days fed into next week
 
     plan = TrainingPlan(
         strategy_name=best.strategy_name,
