@@ -156,7 +156,12 @@ You will be given:
 - All long runs with their dates and day names
 - A sample of paced workouts for pace verification
 
-Return JSON: { "audit_passed": bool, "audit_notes": "..." }
+Return JSON with exactly these keys:
+  "audit_passed": bool
+  "audit_notes": string — human-readable summary of what passed and failed
+  "failed_dates": list of ISO date strings (YYYY-MM-DD) for every day that has a problem
+                  (wrong long-run day, bad spacing, wrong pace, etc.). Empty list if all passed.
+
 Only return valid JSON, no markdown fences.
 """
 
@@ -276,6 +281,7 @@ def golden_thread_validator(state: GraphState) -> GraphState:
         update={
             "audit_passed": result.get("audit_passed", False),
             "audit_notes": result.get("audit_notes", ""),
+            "failed_dates": result.get("failed_dates", []),
         }
     )
 

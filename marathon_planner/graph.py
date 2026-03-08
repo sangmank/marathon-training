@@ -97,12 +97,16 @@ def _retry_envelope(state: GraphState) -> GraphState:
 
 
 def _retry_schedule(state: GraphState) -> GraphState:
+    # Keep training_plan so detailed_scheduler can do targeted re-planning
+    # of only the failed dates instead of regenerating everything.
+    # Clear final_plan so the auditor runs fresh on the patched plan.
+    failed = state.final_plan.failed_dates if state.final_plan else []
+    notes = state.final_plan.audit_notes if state.final_plan else ""
     return state.model_copy(update={
         "retry_count": state.retry_count + 1,
-        "training_plan": None,
         "final_plan": None,
         "error_messages": state.error_messages
-        + [f"Golden thread audit failed. Retry {state.retry_count + 1}."],
+        + [f"Golden thread audit failed (retry {state.retry_count + 1}): {notes}. Re-planning {len(failed)} date(s)."],
     })
 
 
@@ -282,5 +286,10 @@ def run_pipeline(
 
     # Save complete final state as a convenience snapshot
     save_json(run_dir, "99_full_state.json", final_dict)
+
+    # Save human-readable markdown plan
+    from marathon_planner.output import save_markdown
+    md_path = save_markdown(run_dir, final_state)
+    print(f"Markdown plan: {md_path}")
 
     return final_state

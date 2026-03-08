@@ -157,8 +157,26 @@ def _generate_week(
     )
 
 
+def _failed_week_indices(failed_dates: list[str], plan_start_date: date, weeks: int) -> set[int]:
+    """Return the set of week indices (0-based) that contain at least one failed date."""
+    indices: set[int] = set()
+    for d in failed_dates:
+        try:
+            delta = (date.fromisoformat(d) - plan_start_date).days
+            idx = delta // 7
+            if 0 <= idx < weeks:
+                indices.add(idx)
+        except ValueError:
+            pass
+    return indices
+
+
 def detailed_scheduler(state: GraphState) -> GraphState:
-    """Convert the best-surviving envelope into a day-by-day training plan."""
+    """Convert the best-surviving envelope into a day-by-day training plan.
+
+    On an audit retry, only regenerates weeks that contain failed dates;
+    all other weeks are kept from the existing training_plan unchanged.
+    """
     cfg = state.config
     envelopes = state.approved_envelopes
 
@@ -168,20 +186,37 @@ def detailed_scheduler(state: GraphState) -> GraphState:
             update={"error_messages": state.error_messages + ["No valid envelopes to schedule."]}
         )
 
+    # Detect retry: existing plan + failed_dates from the last audit
+    existing_plan = state.training_plan
+    failed_dates: list[str] = []
     audit_feedback = ""
-    if state.final_plan and state.final_plan.audit_notes:
-        audit_feedback = state.final_plan.audit_notes
+    if existing_plan and existing_plan.failed_dates:
+        failed_dates = existing_plan.failed_dates
+        audit_feedback = existing_plan.audit_notes
         print(
-            f"  [{datetime.now().strftime('%H:%M:%S')}] detailed_scheduler: retrying with audit feedback: {audit_feedback}",
+            f"  [{datetime.now().strftime('%H:%M:%S')}] detailed_scheduler: targeted retry — "
+            f"re-planning {len(failed_dates)} failed date(s) in audit",
             flush=True,
         )
 
     weeks = len(best.weekly_miles)
-    print(
-        f"  [{datetime.now().strftime('%H:%M:%S')}] detailed_scheduler: generating {weeks} weeks "
-        f"({weeks} LLM calls) for strategy '{best.strategy_name}'",
-        flush=True,
-    )
+    failed_week_idxs = _failed_week_indices(failed_dates, cfg.plan_start_date, weeks)
+    is_partial_retry = bool(existing_plan and failed_week_idxs)
+
+    if is_partial_retry:
+        print(
+            f"  [{datetime.now().strftime('%H:%M:%S')}] detailed_scheduler: re-planning "
+            f"week(s) {sorted(w + 1 for w in failed_week_idxs)} of {weeks} "
+            f"(keeping {weeks - len(failed_week_idxs)} week(s) unchanged)",
+            flush=True,
+        )
+    else:
+        print(
+            f"  [{datetime.now().strftime('%H:%M:%S')}] detailed_scheduler: generating {weeks} weeks "
+            f"({weeks} LLM calls) for strategy '{best.strategy_name}'",
+            flush=True,
+        )
+
     paces = training_paces(cfg.vdot)
     llm = _get_llm()
     cfg_dict = {
@@ -192,31 +227,43 @@ def detailed_scheduler(state: GraphState) -> GraphState:
     if state.agent_documents:
         extra_context = state.agent_documents.build_context_block("detailed_scheduler")
 
+    # Build a lookup of existing workouts by week index for partial retries
+    existing_by_week: dict[int, list[DailyWorkout]] = {}
+    if is_partial_retry and existing_plan:
+        for i, w in enumerate(existing_plan.workouts):
+            existing_by_week.setdefault(i // 7, []).append(w)
+
     all_workouts: list[DailyWorkout] = []
     prev_week_tail: list[DailyWorkout] = []
 
     for week_idx in range(weeks):
         week_start = cfg.plan_start_date + timedelta(weeks=week_idx)
-        weekly_miles = best.weekly_miles[week_idx]
-        strength_hours = (
-            best.weekly_strength_hours[week_idx]
-            if week_idx < len(best.weekly_strength_hours)
-            else 0.5
-        )
-        week_workouts = _generate_week(
-            llm=llm,
-            week_num=week_idx + 1,
-            week_start=week_start,
-            weekly_miles=weekly_miles,
-            strength_hours=strength_hours,
-            paces=paces,
-            cfg_dict=cfg_dict,
-            extra_context=extra_context,
-            audit_feedback=audit_feedback,
-            prev_week_tail=prev_week_tail,
-        )
+
+        if is_partial_retry and week_idx not in failed_week_idxs:
+            # Keep existing workouts for this week unchanged
+            week_workouts = existing_by_week.get(week_idx, [])
+        else:
+            weekly_miles = best.weekly_miles[week_idx]
+            strength_hours = (
+                best.weekly_strength_hours[week_idx]
+                if week_idx < len(best.weekly_strength_hours)
+                else 0.5
+            )
+            week_workouts = _generate_week(
+                llm=llm,
+                week_num=week_idx + 1,
+                week_start=week_start,
+                weekly_miles=weekly_miles,
+                strength_hours=strength_hours,
+                paces=paces,
+                cfg_dict=cfg_dict,
+                extra_context=extra_context,
+                audit_feedback=audit_feedback,
+                prev_week_tail=prev_week_tail,
+            )
+
         all_workouts.extend(week_workouts)
-        prev_week_tail = week_workouts[-2:]  # last 2 days fed into next week
+        prev_week_tail = week_workouts[-2:] if len(week_workouts) >= 2 else week_workouts
 
     plan = TrainingPlan(
         strategy_name=best.strategy_name,

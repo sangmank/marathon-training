@@ -57,6 +57,7 @@ class TrainingPlan(BaseModel):
     workouts: list[DailyWorkout] = Field(default_factory=list)
     audit_passed: bool = False
     audit_notes: str = ""
+    failed_dates: list[str] = Field(default_factory=list)  # ISO dates flagged by auditor
 
 
 class GraphState(BaseModel):
