@@ -70,7 +70,14 @@ def _check_audit(state: GraphState) -> str:
         return END
     if state.retry_count < state.max_retries:
         return "retry_schedule"
-    return END  # return best attempt even if minor audit issues
+    # Max retries exhausted — accept the best attempt but warn loudly
+    notes = plan.audit_notes if plan else "no plan"
+    print(
+        f"[WARN] Audit FAILED after {state.max_retries} retries — accepting plan with issues.\n"
+        f"       Audit notes: {notes}",
+        flush=True,
+    )
+    return END
 
 
 def _retry_strategy(state: GraphState) -> GraphState:

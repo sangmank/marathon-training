@@ -73,8 +73,9 @@ def _generate_week(
     prev_week_tail: list[DailyWorkout] | None = None,
 ) -> list[DailyWorkout]:
     """Ask the LLM to schedule one week of workouts, retrying on parse/validation errors."""
-    days = [(week_start + timedelta(days=i)).isoformat() for i in range(7)]
-    day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    # Derive actual day names from the real calendar dates — never hardcode
+    day_dates = [week_start + timedelta(days=i) for i in range(7)]
+    date_day_pairs = [(d.strftime("%A"), d.isoformat()) for d in day_dates]
 
     tail_context = ""
     if prev_week_tail:
@@ -94,7 +95,7 @@ def _generate_week(
         f"- Training paces: {json.dumps(paces)}\n"
         f"- Preferred long run day: {cfg_dict['preferred_long_run_day']}\n"
         f"- Max weekly hours: {cfg_dict['weekly_max_total_hours']}\n"
-        f"- Dates: {list(zip(day_names, days))}"
+        f"- Dates (day_of_week, ISO date): {date_day_pairs}"
         f"{tail_context}\n\n"
         f"Generate the 7-day schedule."
     )
