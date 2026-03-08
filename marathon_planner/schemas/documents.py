@@ -45,6 +45,7 @@ class AgentDocuments(BaseModel):
     global_docs: list[DocumentSource] = []
     strategy_proposer: list[DocumentSource] = []
     philosophy_validator: list[DocumentSource] = []
+    envelope_architect: list[DocumentSource] = []
     biomechanical_validator: list[DocumentSource] = []
     detailed_scheduler: list[DocumentSource] = []
     golden_thread_validator: list[DocumentSource] = []
