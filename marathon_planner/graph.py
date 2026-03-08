@@ -247,7 +247,20 @@ def run_pipeline(
     # Save inputs immediately
     save_json(run_dir, "00_input_config.json", cfg.model_dump())
     if agent_docs:
-        save_json(run_dir, "00_input_documents.json", agent_docs.model_dump())
+        # Embed file content so the saved JSON shows exactly what was injected,
+        # not just the path reference.
+        docs_snapshot = agent_docs.model_dump()
+        for field_name, doc_dicts in docs_snapshot.items():
+            if not isinstance(doc_dicts, list):
+                continue
+            sources = getattr(agent_docs, field_name, [])
+            for doc_dict, source in zip(doc_dicts, sources):
+                if doc_dict.get("path") and doc_dict.get("text") is None:
+                    try:
+                        doc_dict["text"] = source.load()
+                    except OSError as exc:
+                        doc_dict["text"] = f"[could not read: {exc}]"
+        save_json(run_dir, "00_input_documents.json", docs_snapshot)
     print(f"Run output directory: {run_dir}")
 
     initial_state = GraphState(
