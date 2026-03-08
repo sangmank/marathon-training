@@ -229,15 +229,12 @@ def golden_thread_validator(state: GraphState) -> GraphState:
     paces = training_paces(cfg.vdot)
 
     envelope = state.selected_envelope
-    envelope_info = (
-        f"peak_weekly_miles={envelope.peak_weekly_miles}, taper_weeks={plan.weeks - len([w for w in envelope.weekly_miles if w == max(envelope.weekly_miles)]) - (plan.weeks - len(envelope.weekly_miles))}"
-        if envelope else "not available"
-    )
-    # Simpler: just pull peak and last few weeks
-    if envelope:
+    if envelope and envelope.weekly_miles:
         peak = max(envelope.weekly_miles)
         taper_weeks = sum(1 for m in envelope.weekly_miles[-4:] if m < peak * 0.9)
         envelope_info = f"peak_weekly_miles={peak:.1f}, taper_weeks≈{taper_weeks}"
+    else:
+        envelope_info = "not available"
 
     plan_summary = _build_audit_summary(plan, plan.weeks)
 
