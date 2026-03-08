@@ -48,6 +48,9 @@ Rules:
 4. Include at least one full Rest day per week.
 5. Distribute Easy runs to fill remaining mileage.
 6. Place Strength sessions on Easy or Rest days, never on Hard days.
+7. If the race_date falls within this week, that day must be workout_type "Rest" with 0 miles
+   (the race itself is added separately after scheduling — do not invent a race workout).
+   Also schedule no Hard days in the 2 days before race_date.
 
 Return a JSON array of exactly 7 objects, one per day of the week (starting Monday), with keys:
   date (ISO), day_of_week, workout_type, description, distance_miles, duration_minutes, pace_target, notes
@@ -55,6 +58,34 @@ Return a JSON array of exactly 7 objects, one per day of the week (starting Mond
 pace_target must always be a string (use "" for Rest days, never null).
 Only return valid JSON array, no markdown fences.
 """
+
+_RACE_DISTANCES: dict[str, float] = {
+    "5k": 3.1,
+    "10k": 6.2,
+    "half_marathon": 13.1,
+    "marathon": 26.2,
+}
+
+
+def _apply_race_day(workouts: list[DailyWorkout], cfg: object) -> list[DailyWorkout]:
+    """Replace the workout on race_date with a Race entry."""
+    race_date_str = cfg.race_date.isoformat()
+    distance = _RACE_DISTANCES.get(cfg.target_race_type, 0.0)
+    race_type_label = cfg.target_race_type.replace("_", " ").title()
+
+    return [
+        DailyWorkout(
+            date=w.date,
+            day_of_week=w.day_of_week,
+            workout_type="Race",
+            description=f"{race_type_label} — goal: {cfg.target_pace}",
+            distance_miles=distance,
+            duration_minutes=0.0,
+            pace_target=cfg.target_pace,
+            notes="Race day. Execute your plan!",
+        ) if w.date == race_date_str else w
+        for w in workouts
+    ]
 
 
 _WEEK_MAX_ATTEMPTS = 3
@@ -95,6 +126,7 @@ def _generate_week(
         f"- Training paces: {json.dumps(paces)}\n"
         f"- Preferred long run day: {cfg_dict['preferred_long_run_day']}\n"
         f"- Max weekly hours: {cfg_dict['weekly_max_total_hours']}\n"
+        f"- Race date: {cfg_dict['race_date']}\n"
         f"- Dates (day_of_week, ISO date): {date_day_pairs}"
         f"{tail_context}\n\n"
         f"Generate the 7-day schedule."
@@ -222,6 +254,7 @@ def detailed_scheduler(state: GraphState) -> GraphState:
     cfg_dict = {
         "preferred_long_run_day": cfg.preferred_long_run_day,
         "weekly_max_total_hours": cfg.weekly_max_total_hours,
+        "race_date": cfg.race_date.isoformat(),
     }
     extra_context = ""
     if state.agent_documents:
@@ -264,6 +297,8 @@ def detailed_scheduler(state: GraphState) -> GraphState:
 
         all_workouts.extend(week_workouts)
         prev_week_tail = week_workouts[-2:] if len(week_workouts) >= 2 else week_workouts
+
+    all_workouts = _apply_race_day(all_workouts, cfg)
 
     plan = TrainingPlan(
         strategy_name=best.strategy_name,
