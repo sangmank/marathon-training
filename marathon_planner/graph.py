@@ -97,13 +97,21 @@ def _retry_envelope(state: GraphState) -> GraphState:
 
 
 def _retry_schedule(state: GraphState) -> GraphState:
-    # Keep training_plan so detailed_scheduler can do targeted re-planning
-    # of only the failed dates instead of regenerating everything.
-    # Clear final_plan so the auditor runs fresh on the patched plan.
+    # failed_dates live in final_plan (set by golden_thread_validator).
+    # We must copy them into training_plan before clearing final_plan,
+    # otherwise detailed_scheduler won't know which weeks to re-plan.
     failed = state.final_plan.failed_dates if state.final_plan else []
     notes = state.final_plan.audit_notes if state.final_plan else ""
+
+    updated_training_plan = state.training_plan
+    if state.training_plan and failed:
+        updated_training_plan = state.training_plan.model_copy(
+            update={"failed_dates": failed, "audit_notes": notes}
+        )
+
     return state.model_copy(update={
         "retry_count": state.retry_count + 1,
+        "training_plan": updated_training_plan,
         "final_plan": None,
         "error_messages": state.error_messages
         + [f"Golden thread audit failed (retry {state.retry_count + 1}): {notes}. Re-planning {len(failed)} date(s)."],

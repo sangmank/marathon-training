@@ -452,6 +452,36 @@ class TestRetrySchedule:
         assert result.training_plan is not None
         assert len(result.training_plan.workouts) == len(plan.workouts)
 
+    def test_failed_dates_copied_from_final_plan_to_training_plan(self, cfg):
+        """failed_dates must be forwarded into training_plan so detailed_scheduler sees them."""
+        from marathon_planner.graph import _retry_schedule
+        plan = _make_full_plan(cfg, WEEKS)
+        audit = plan.model_copy(update={
+            "audit_passed": False,
+            "audit_notes": "Bad spacing.",
+            "failed_dates": ["2026-03-13", "2026-03-20"],
+        })
+        state = GraphState(config=cfg, training_plan=plan, final_plan=audit)
+
+        result = _retry_schedule(state)
+
+        assert result.training_plan.failed_dates == ["2026-03-13", "2026-03-20"]
+
+    def test_failed_dates_not_lost_when_final_plan_cleared(self, cfg):
+        """After _retry_schedule, final_plan is None but failed_dates survive in training_plan."""
+        from marathon_planner.graph import _retry_schedule
+        plan = _make_full_plan(cfg, WEEKS)
+        audit = plan.model_copy(update={
+            "audit_passed": False,
+            "failed_dates": ["2026-03-13"],
+        })
+        state = GraphState(config=cfg, training_plan=plan, final_plan=audit)
+
+        result = _retry_schedule(state)
+
+        assert result.final_plan is None
+        assert "2026-03-13" in result.training_plan.failed_dates
+
     def test_final_plan_cleared_on_retry(self, cfg):
         """_retry_schedule must clear final_plan so the auditor runs fresh."""
         from marathon_planner.graph import _retry_schedule
