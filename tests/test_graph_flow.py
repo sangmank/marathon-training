@@ -134,8 +134,20 @@ class TestPhilosophyValidator:
 
 
 # ---------------------------------------------------------------------------
-# Envelope Architect (pure — no LLM)
+# Envelope Architect (LLM-based)
 # ---------------------------------------------------------------------------
+
+def _make_envelope_response(strategy_names: list[str], weeks: int) -> str:
+    """Build a fake LLM JSON response for envelope_architect."""
+    return json.dumps([
+        {
+            "strategy_name": name,
+            "weekly_miles": [round(20.0 + i * 1.5, 1) for i in range(weeks)],
+            "weekly_strength_hours": [round(1.2 - i * 0.03, 2) for i in range(weeks)],
+        }
+        for name in strategy_names
+    ])
+
 
 class TestEnvelopeArchitect:
     def test_produces_envelope_per_approved_strategy(self, base_config):
@@ -146,11 +158,22 @@ class TestEnvelopeArchitect:
         ]
         state = GraphState(config=base_config, validated_strategies=strategies)
 
-        from marathon_planner.agents.envelope_architect import envelope_architect
-        result = envelope_architect(state)
+        mock_response = MagicMock()
+        mock_response.content = _make_envelope_response(
+            ["Balanced Approach", "Speed Specialist"], base_config.weeks_to_race
+        )
+
+        with patch("marathon_planner.agents.envelope_architect.ChatGoogleGenerativeAI") as MockLLM:
+            MockLLM.return_value.invoke.return_value = mock_response
+            from marathon_planner.agents.envelope_architect import envelope_architect
+            result = envelope_architect(state)
 
         # Only 2 approved strategies should produce envelopes
         assert len(result.volume_envelopes) == 2
+        names = {e.strategy_name for e in result.volume_envelopes}
+        assert "Balanced Approach" in names
+        assert "Speed Specialist" in names
+        assert "Aerobic Monster" not in names
 
     def test_envelope_length_matches_weeks(self, base_config):
         strategies = [
@@ -158,11 +181,63 @@ class TestEnvelopeArchitect:
         ]
         state = GraphState(config=base_config, validated_strategies=strategies)
 
-        from marathon_planner.agents.envelope_architect import envelope_architect
-        result = envelope_architect(state)
+        mock_response = MagicMock()
+        mock_response.content = _make_envelope_response(
+            ["Balanced Approach"], base_config.weeks_to_race
+        )
+
+        with patch("marathon_planner.agents.envelope_architect.ChatGoogleGenerativeAI") as MockLLM:
+            MockLLM.return_value.invoke.return_value = mock_response
+            from marathon_planner.agents.envelope_architect import envelope_architect
+            result = envelope_architect(state)
 
         envelope = result.volume_envelopes[0]
         assert len(envelope.weekly_miles) == base_config.weeks_to_race
+        assert len(envelope.weekly_strength_hours) == base_config.weeks_to_race
+
+    def test_recovery_context_reaches_llm_prompt(self, base_config):
+        """Global docs (e.g. post-race recovery note) must appear in the LLM system prompt."""
+        from marathon_planner.schemas.documents import AgentDocuments, DocumentSource
+
+        strategies = [
+            CandidateStrategy(name="Balanced Approach", peak_weekly_miles=48, taper_weeks=3, approved=True),
+        ]
+        agent_docs = AgentDocuments(
+            global_docs=[DocumentSource(text="Runner needs post-marathon recovery for first 3 weeks.")]
+        )
+        state = GraphState(config=base_config, validated_strategies=strategies, agent_documents=agent_docs)
+
+        mock_response = MagicMock()
+        mock_response.content = _make_envelope_response(["Balanced Approach"], base_config.weeks_to_race)
+
+        with patch("marathon_planner.agents.envelope_architect.ChatGoogleGenerativeAI") as MockLLM:
+            MockLLM.return_value.invoke.return_value = mock_response
+            from marathon_planner.agents.envelope_architect import envelope_architect
+            envelope_architect(state)
+
+        call_args = MockLLM.return_value.invoke.call_args[0][0]
+        system_content = next(m["content"] for m in call_args if m["role"] == "system")
+        assert "post-marathon recovery" in system_content
+
+    def test_unapproved_strategies_excluded_from_prompt(self, base_config):
+        """The LLM user message must not include strategies that failed validation."""
+        strategies = [
+            CandidateStrategy(name="Approved", peak_weekly_miles=48, taper_weeks=3, approved=True),
+            CandidateStrategy(name="Rejected", peak_weekly_miles=70, taper_weeks=3, approved=False),
+        ]
+        state = GraphState(config=base_config, validated_strategies=strategies)
+
+        mock_response = MagicMock()
+        mock_response.content = _make_envelope_response(["Approved"], base_config.weeks_to_race)
+
+        with patch("marathon_planner.agents.envelope_architect.ChatGoogleGenerativeAI") as MockLLM:
+            MockLLM.return_value.invoke.return_value = mock_response
+            from marathon_planner.agents.envelope_architect import envelope_architect
+            envelope_architect(state)
+
+        call_args = MockLLM.return_value.invoke.call_args[0][0]
+        user_content = next(m["content"] for m in call_args if m["role"] == "user")
+        assert "Rejected" not in user_content
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +267,99 @@ class TestBiomechanicalValidator:
         result = biomechanical_validator(state)
 
         assert result.approved_envelopes[0].passed_biomechanical_check is False
+
+
+# ---------------------------------------------------------------------------
+# DailyWorkout schema
+# ---------------------------------------------------------------------------
+
+class TestDailyWorkout:
+    def test_null_pace_target_coerced_to_empty_string(self):
+        """LLM may return null for pace_target on Rest days — must not crash."""
+        workout = DailyWorkout(
+            date="2026-03-09",
+            day_of_week="Monday",
+            workout_type="Rest",
+            pace_target=None,
+        )
+        assert workout.pace_target == ""
+
+    def test_null_description_and_notes_coerced(self):
+        workout = DailyWorkout(
+            date="2026-03-09",
+            day_of_week="Monday",
+            workout_type="Rest",
+            description=None,
+            notes=None,
+        )
+        assert workout.description == ""
+        assert workout.notes == ""
+
+    def test_valid_string_pace_target_preserved(self):
+        workout = DailyWorkout(
+            date="2026-03-09",
+            day_of_week="Tuesday",
+            workout_type="Easy",
+            pace_target="8:30/mile",
+        )
+        assert workout.pace_target == "8:30/mile"
+
+
+# ---------------------------------------------------------------------------
+# Detailed Scheduler — week-level retry
+# ---------------------------------------------------------------------------
+
+class TestDetailedSchedulerRetry:
+    def _make_week(self, workout_type: str = "Easy", pace: str = "8:30/mile") -> list[dict]:
+        return [
+            {
+                "date": f"2026-03-{9 + i:02d}",
+                "day_of_week": ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"][i],
+                "workout_type": workout_type,
+                "description": "Run",
+                "distance_miles": 5.0,
+                "duration_minutes": 45.0,
+                "pace_target": pace,
+                "notes": "",
+            }
+            for i in range(7)
+        ]
+
+    def test_retries_on_validation_error(self, base_config):
+        """If the first LLM response has an invalid field, a retry is made."""
+        from marathon_planner.tools.workload import build_volume_envelope
+        from marathon_planner.schemas.state import VolumeEnvelope
+
+        miles = build_volume_envelope(base_config.weeks_to_race, 48, taper_weeks=3)
+        envelope = VolumeEnvelope(
+            strategy_name="Balanced Approach",
+            weekly_miles=miles,
+            weekly_strength_hours=[0.7] * len(miles),
+            passed_biomechanical_check=True,
+        )
+        state = base_state = GraphState(
+            config=base_config,
+            approved_envelopes=[envelope],
+        )
+
+        bad_week = self._make_week()
+        bad_week[0]["pace_target"] = None   # will fail validation before our coercion layer
+        bad_week[0]["distance_miles"] = "not-a-number"  # invalid float → ValidationError
+
+        good_week = self._make_week()
+
+        responses = iter([
+            MagicMock(content=json.dumps(bad_week)),
+            MagicMock(content=json.dumps(good_week)),
+        ] * 20)  # enough for all weeks
+
+        with patch("marathon_planner.agents.detailed_scheduler.ChatGoogleGenerativeAI") as MockLLM:
+            MockLLM.return_value.invoke.side_effect = lambda *a, **kw: next(responses)
+            from marathon_planner.agents.detailed_scheduler import detailed_scheduler
+            result = detailed_scheduler(state)
+
+        assert result.training_plan is not None
+        assert len(result.training_plan.workouts) == base_config.weeks_to_race * 7
 
 
 # ---------------------------------------------------------------------------
