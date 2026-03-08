@@ -137,6 +137,12 @@ def _generate_week(
         try:
             data = json.loads(raw)
             workouts = [DailyWorkout(**item) for item in data]
+            # Overwrite day_of_week from the ISO date — never trust the LLM for this
+            for w in workouts:
+                try:
+                    w.day_of_week = datetime.strptime(w.date, "%Y-%m-%d").strftime("%A")
+                except ValueError:
+                    pass
             return workouts
         except Exception as exc:
             last_error = exc

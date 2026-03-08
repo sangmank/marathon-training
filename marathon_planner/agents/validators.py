@@ -142,15 +142,77 @@ def biomechanical_validator(state: GraphState) -> GraphState:
 
 _AUDIT_SYSTEM = """\
 You are a final quality auditor for marathon training plans. Check the plan against these criteria:
-1. Does peak mileage match the approved envelope's peak?
-2. Are there at least 2 easy days between any two hard days (Threshold/Interval)?
-3. Is the Long Run placed on the preferred day?
-4. Is the taper at the right duration for the race type?
-5. Do paces in the plan match the runner's VDOT-derived training paces?
+1. Does the peak weekly mileage in the plan match the approved envelope peak?
+2. Are there at least 2 easy/rest days between any two hard days (Threshold/Interval/Long Run)?
+3. Is every Long Run placed on the preferred_long_run_day?
+4. Is the taper the correct duration (taper_weeks) and does mileage reduce progressively?
+5. Do pace targets in workouts match the runner's VDOT-derived training paces?
+
+You will be given:
+- Runner config and VDOT paces
+- Approved envelope: peak mileage and taper_weeks
+- Full weekly mileage summary (one row per week)
+- All hard sessions with their dates and day names
+- All long runs with their dates and day names
+- A sample of paced workouts for pace verification
 
 Return JSON: { "audit_passed": bool, "audit_notes": "..." }
 Only return valid JSON, no markdown fences.
 """
+
+
+def _build_audit_summary(plan: "TrainingPlan", weeks: int) -> str:
+    """Build a structured summary of the plan for the auditor."""
+    from collections import defaultdict
+
+    hard_types = {"Threshold", "Interval", "Tempo", "Long Run"}
+
+    # Group workouts by week
+    weekly: dict[int, list] = defaultdict(list)
+    for i, w in enumerate(plan.workouts):
+        weekly[i // 7].append(w)
+
+    # Weekly mileage table
+    weekly_summary = []
+    for wk, workouts in sorted(weekly.items()):
+        total = sum(w.distance_miles for w in workouts)
+        hard_days = [w.day_of_week for w in workouts if w.workout_type in hard_types]
+        weekly_summary.append(f"  Week {wk + 1}: {total:.1f} mi  hard_days={hard_days}")
+
+    # All hard sessions
+    hard_sessions = [
+        f"  {w.date} ({w.day_of_week}): {w.workout_type}"
+        for w in plan.workouts if w.workout_type in hard_types
+    ]
+
+    # All long runs
+    long_runs = [
+        f"  {w.date} ({w.day_of_week}): {w.distance_miles:.1f} mi"
+        for w in plan.workouts if w.workout_type == "Long Run"
+    ]
+
+    # Sample paced workouts (first 10 non-rest with a pace)
+    paced = [
+        f"  {w.date} {w.workout_type}: {w.pace_target}"
+        for w in plan.workouts if w.pace_target and w.workout_type != "Rest"
+    ][:10]
+
+    lines = [
+        f"Total weeks: {weeks}, Total workouts: {len(plan.workouts)}",
+        "",
+        "Weekly mileage:",
+        *weekly_summary,
+        "",
+        "All hard sessions:",
+        *hard_sessions,
+        "",
+        "All long runs:",
+        *long_runs,
+        "",
+        "Sample paced workouts:",
+        *paced,
+    ]
+    return "\n".join(lines)
 
 
 def golden_thread_validator(state: GraphState) -> GraphState:
@@ -166,13 +228,25 @@ def golden_thread_validator(state: GraphState) -> GraphState:
     from marathon_planner.tools.vdot import training_paces
     paces = training_paces(cfg.vdot)
 
+    envelope = state.selected_envelope
+    envelope_info = (
+        f"peak_weekly_miles={envelope.peak_weekly_miles}, taper_weeks={plan.weeks - len([w for w in envelope.weekly_miles if w == max(envelope.weekly_miles)]) - (plan.weeks - len(envelope.weekly_miles))}"
+        if envelope else "not available"
+    )
+    # Simpler: just pull peak and last few weeks
+    if envelope:
+        peak = max(envelope.weekly_miles)
+        taper_weeks = sum(1 for m in envelope.weekly_miles[-4:] if m < peak * 0.9)
+        envelope_info = f"peak_weekly_miles={peak:.1f}, taper_weeks≈{taper_weeks}"
+
+    plan_summary = _build_audit_summary(plan, plan.weeks)
+
     user_msg = (
-        f"Runner config: vdot={cfg.vdot}, preferred_long_run_day={cfg.preferred_long_run_day}, "
-        f"target_race_type={cfg.target_race_type}, max_hours={cfg.weekly_max_total_hours}\n"
-        f"VDOT paces: {json.dumps(paces)}\n\n"
-        f"Training plan ({len(plan.workouts)} workouts):\n"
-        f"{json.dumps([w.model_dump() for w in plan.workouts[:14]], indent=2)}\n"
-        f"... (showing first 14 days)\n\n"
+        f"Runner: vdot={cfg.vdot}, preferred_long_run_day={cfg.preferred_long_run_day}, "
+        f"target_race_type={cfg.target_race_type}, race_date={cfg.race_date}\n"
+        f"VDOT paces: {json.dumps(paces)}\n"
+        f"Approved envelope: {envelope_info}\n\n"
+        f"Plan summary:\n{plan_summary}\n\n"
         f"Audit the plan against all criteria."
     )
 
