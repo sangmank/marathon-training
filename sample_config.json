@@ -1,0 +1,15 @@
+{
+  "age": 41,
+  "gender": "male",
+  "injury_risk_tolerance": "medium",
+  "race_date": "2026-05-31",
+  "target_race_type": "half_marathon",
+  "target_pace": "1:44:52",
+  "preferred_long_run_day": "Sunday",
+  "weekly_max_total_hours": 8.5,
+  "plan_start_date": "2026-03-07",
+  "latest_results": [
+    {"distance": "half_marathon", "time": "1:52:00"},
+    {"distance": "marathon",      "time": "4:09:00"}
+  ]
+}

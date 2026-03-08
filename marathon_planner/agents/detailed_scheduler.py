@@ -1,0 +1,195 @@
+"""Agent 5: Detailed Scheduler — converts the selected envelope into daily workouts."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import date, datetime, timedelta
+
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from marathon_planner.schemas.state import DailyWorkout, GraphState, TrainingPlan, VolumeEnvelope
+from marathon_planner.tools.vdot import training_paces
+
+_MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")
+
+
+def _get_llm() -> ChatGoogleGenerativeAI:
+    return ChatGoogleGenerativeAI(model=_MODEL, temperature=0.2)
+
+
+def _select_best_envelope(envelopes: list[VolumeEnvelope]) -> VolumeEnvelope | None:
+    """Pick the single best envelope: passed biomechanical check, highest average mileage."""
+    candidates = [e for e in envelopes if e.passed_biomechanical_check]
+    if not candidates:
+        # Fallback: accept any envelope
+        candidates = envelopes
+    if not candidates:
+        return None
+    return max(candidates, key=lambda e: sum(e.weekly_miles) / max(len(e.weekly_miles), 1))
+
+
+_SCHEDULER_SYSTEM = """\
+You are a marathon training plan scheduler.
+Given a weekly mileage target and training paces, generate a 7-day workout schedule for ONE week.
+
+Rules:
+1. Place the Long Run on the preferred_long_run_day.
+2. Never schedule two Hard days (Threshold, Interval, Long Run) back-to-back.
+3. Include at least one full Rest day per week.
+4. Distribute Easy runs to fill remaining mileage.
+5. Place Strength sessions on Easy or Rest days, never on Hard days.
+
+Return a JSON array of exactly 7 objects, one per day of the week (starting Monday), with keys:
+  date (ISO), day_of_week, workout_type, description, distance_miles, duration_minutes, pace_target, notes
+
+Only return valid JSON array, no markdown fences.
+"""
+
+
+_WEEK_MAX_ATTEMPTS = 3
+
+
+def _generate_week(
+    llm: ChatGoogleGenerativeAI,
+    week_num: int,
+    week_start: date,
+    weekly_miles: float,
+    strength_hours: float,
+    paces: dict[str, str],
+    cfg_dict: dict,
+    extra_context: str = "",
+    audit_feedback: str = "",
+) -> list[DailyWorkout]:
+    """Ask the LLM to schedule one week of workouts, retrying on parse/validation errors."""
+    days = [(week_start + timedelta(days=i)).isoformat() for i in range(7)]
+    day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+    base_user_msg = (
+        f"Week {week_num} schedule:\n"
+        f"- Target weekly miles: {weekly_miles}\n"
+        f"- Strength hours this week: {strength_hours}h\n"
+        f"- Training paces: {json.dumps(paces)}\n"
+        f"- Preferred long run day: {cfg_dict['preferred_long_run_day']}\n"
+        f"- Max weekly hours: {cfg_dict['weekly_max_total_hours']}\n"
+        f"- Dates: {list(zip(day_names, days))}\n\n"
+        f"Generate the 7-day schedule."
+    )
+
+    last_error: Exception | None = None
+    for attempt in range(1, _WEEK_MAX_ATTEMPTS + 1):
+        user_msg = base_user_msg
+        if last_error is not None:
+            user_msg += f"\n\nPrevious attempt failed validation: {last_error}\nFix the issue and return valid JSON only."
+
+        print(
+            f"  [{datetime.now().strftime('%H:%M:%S')}] LLM call: week {week_num} schedule "
+            f"({weekly_miles:.1f} mi, {strength_hours:.1f}h strength)"
+            + (f" [attempt {attempt}/{_WEEK_MAX_ATTEMPTS}]" if attempt > 1 else ""),
+            flush=True,
+        )
+        system_prompt = _SCHEDULER_SYSTEM + extra_context
+        if audit_feedback:
+            system_prompt += f"\n\nPREVIOUS PLAN AUDIT FAILED — fix these issues:\n{audit_feedback}"
+
+        t0 = time.monotonic()
+        response = llm.invoke([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_msg},
+        ])
+        print(f"  [{datetime.now().strftime('%H:%M:%S')}] LLM done in {time.monotonic() - t0:.1f}s", flush=True)
+
+        content = response.content
+        if isinstance(content, list):
+            raw = "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content)
+        else:
+            raw = content
+        raw = raw.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+        raw = raw.strip()
+
+        try:
+            data = json.loads(raw)
+            workouts = [DailyWorkout(**item) for item in data]
+            return workouts
+        except Exception as exc:
+            last_error = exc
+            print(
+                f"  [{datetime.now().strftime('%H:%M:%S')}] Week {week_num} attempt {attempt} failed: {exc}",
+                flush=True,
+            )
+
+    raise RuntimeError(
+        f"Week {week_num} failed after {_WEEK_MAX_ATTEMPTS} attempts. Last error: {last_error}"
+    )
+
+
+def detailed_scheduler(state: GraphState) -> GraphState:
+    """Convert the best-surviving envelope into a day-by-day training plan."""
+    cfg = state.config
+    envelopes = state.approved_envelopes
+
+    best = _select_best_envelope(envelopes)
+    if best is None:
+        return state.model_copy(
+            update={"error_messages": state.error_messages + ["No valid envelopes to schedule."]}
+        )
+
+    audit_feedback = ""
+    if state.final_plan and state.final_plan.audit_notes:
+        audit_feedback = state.final_plan.audit_notes
+        print(
+            f"  [{datetime.now().strftime('%H:%M:%S')}] detailed_scheduler: retrying with audit feedback: {audit_feedback}",
+            flush=True,
+        )
+
+    weeks = len(best.weekly_miles)
+    print(
+        f"  [{datetime.now().strftime('%H:%M:%S')}] detailed_scheduler: generating {weeks} weeks "
+        f"({weeks} LLM calls) for strategy '{best.strategy_name}'",
+        flush=True,
+    )
+    paces = training_paces(cfg.vdot)
+    llm = _get_llm()
+    cfg_dict = {
+        "preferred_long_run_day": cfg.preferred_long_run_day,
+        "weekly_max_total_hours": cfg.weekly_max_total_hours,
+    }
+    extra_context = ""
+    if state.agent_documents:
+        extra_context = state.agent_documents.build_context_block("detailed_scheduler")
+
+    all_workouts: list[DailyWorkout] = []
+
+    for week_idx in range(weeks):
+        week_start = cfg.plan_start_date + timedelta(weeks=week_idx)
+        weekly_miles = best.weekly_miles[week_idx]
+        strength_hours = (
+            best.weekly_strength_hours[week_idx]
+            if week_idx < len(best.weekly_strength_hours)
+            else 0.5
+        )
+        week_workouts = _generate_week(
+            llm=llm,
+            week_num=week_idx + 1,
+            week_start=week_start,
+            weekly_miles=weekly_miles,
+            strength_hours=strength_hours,
+            paces=paces,
+            cfg_dict=cfg_dict,
+            extra_context=extra_context,
+            audit_feedback=audit_feedback,
+        )
+        all_workouts.extend(week_workouts)
+
+    plan = TrainingPlan(
+        strategy_name=best.strategy_name,
+        weeks=weeks,
+        workouts=all_workouts,
+    )
+
+    return state.model_copy(update={"training_plan": plan, "selected_envelope": best})

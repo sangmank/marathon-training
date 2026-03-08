@@ -1,0 +1,26 @@
+{
+  "strategy_proposer": [
+    {
+      "text": "The runner has a history of completing both half and full marathons. Prioritise race-specific fitness and lactate threshold work over pure base building, given the 12-week window.",
+      "description": "Training background"
+    }
+  ],
+  "philosophy_validator": [
+    {
+      "text": "Runner is 41 years old. Reject any strategy that requires more than 3 hard sessions per week or exceeds 10% week-over-week mileage increase.",
+      "description": "Age-appropriate safety constraints"
+    }
+  ],
+  "detailed_scheduler": [
+    {
+      "text": "Preferred hard workout days: Tuesday and Thursday. Long run on Sunday. Rest day on Monday. No double workout days.",
+      "description": "Weekly schedule preferences"
+    }
+  ],
+  "golden_thread_validator": [
+    {
+      "text": "Verify the plan includes a 2-week taper before the race and that no hard sessions appear in the final 5 days.",
+      "description": "Taper requirements"
+    }
+  ]
+}
