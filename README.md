@@ -1,10 +1,10 @@
 # Marathon Training Plan Generator
 
-A multi-agent system that generates personalised marathon training plans using [LangGraph](https://github.com/langchain-ai/langgraph) and Google Gemini.
+A multi-agent system that generates personalised marathon (and shorter-race) training plans using [LangGraph](https://github.com/langchain-ai/langgraph) and Google Gemini.
 
 ## How it works
 
-Seven specialised agents collaborate in a validate-and-refine pipeline:
+Six specialised agents collaborate in a validate-and-refine pipeline:
 
 ```
 Strategy Proposer → Philosophy Validator → Envelope Architect
@@ -12,13 +12,15 @@ Strategy Proposer → Philosophy Validator → Envelope Architect
 ```
 
 1. **Strategy Proposer** — generates three candidate training philosophies (Aerobic Monster, Speed Specialist, Balanced Approach).
-2. **Philosophy Validator** — rejects strategies that are unsafe for the runner's risk tolerance or timeline.
-3. **Envelope Architect** — builds week-by-week mileage curves (with cutback weeks) for surviving strategies.
-4. **Biomechanical Validator** — rejects envelopes whose Acute:Chronic Workload Ratio (ACWR) is unsafe.
-5. **Detailed Scheduler** — converts the winning envelope into a daily workout schedule.
-6. **Golden Thread Validator** — audits the final plan against the original config.
+2. **Philosophy Validator** — rejects strategies that are unsafe for the runner's risk tolerance or timeline using deterministic rules plus an LLM check.
+3. **Envelope Architect** — LLM-based agent that builds week-by-week mileage curves for surviving strategies, respecting cutback weeks, taper, and any recovery context supplied via documents. A deterministic post-processor caps week-over-week increases at 10% (active only once mileage exceeds half the strategy's peak, so early build phases are uncapped). After a down/cutback week the cap resets to the pre-down reference so recovery isn't double-penalised.
+4. **Biomechanical Validator** — rejects envelopes whose Acute:Chronic Workload Ratio (ACWR) exceeds the runner's injury risk tolerance.
+5. **Detailed Scheduler** — converts the winning envelope into a daily workout schedule. Enforces hard-day spacing (≥ 2 easy days between hard sessions), respects the week boundary, places long runs on the preferred day, and injects a deterministic Race entry on race day.
+6. **Golden Thread Validator** — audits the final plan and returns a list of problem dates. On failure, only the affected weeks are regenerated (targeted re-planning).
 
-Each run creates a timestamped output directory with one JSON file per pipeline stage.
+Each run creates a timestamped output directory with one JSON file per pipeline stage plus a human-readable `training_plan.md`.
+
+See [AGENTS.md](AGENTS.md) for a detailed description of each agent, the retry loops, and all deterministic constraints.
 
 ---
 
@@ -52,7 +54,7 @@ export GEMINI_MODEL="gemini-1.5-pro"
 poetry run marathon-planner
 ```
 
-Generates a plan for a 35-year-old male, VDOT 50, targeting 3:30 marathon in ~12 months.
+Generates a plan for a 35-year-old male, VDOT 50, targeting a 3:30 marathon.
 
 ---
 
@@ -77,7 +79,7 @@ Create `my_config.json`:
 }
 ```
 
-`vdot` is computed automatically from `latest_results` (the best result wins).  You can still supply it explicitly if you know your score.
+`vdot` is computed automatically from `latest_results` (the best result wins). You can still supply it explicitly if you know your score.
 
 Run:
 
@@ -89,8 +91,7 @@ poetry run marathon-planner my_config.json
 
 ### 3. Passing extra context files (simple)
 
-Use `--context` to inject any `.md` or `.txt` file as global context for all agents.
-Repeat the flag to add multiple files.
+Use `--context` to inject any `.md` or `.txt` file as global context for all agents. Repeat the flag to add multiple files.
 
 ```bash
 # Single context file
@@ -102,20 +103,22 @@ poetry run marathon-planner my_config.json \
   --context race_course_profile.md
 ```
 
+---
+
 ### 4. Fine-grained per-agent documents (advanced)
 
 `--docs` takes a JSON file that routes documents to specific agents.
-This is useful when some context is only relevant to one stage of the pipeline.
 
-#### Which agent to target
+#### Agent document keys
 
-| Key | What it influences |
+| Key | Agent it feeds |
 |---|---|
 | `global_docs` | Every agent (same as `--context`) |
-| `strategy_proposer` | Which training philosophy is chosen (e.g. course profile, coach philosophy) |
-| `philosophy_validator` | Validation rules (e.g. known injury constraints the validator should enforce) |
-| `detailed_scheduler` | Day-by-day scheduling (e.g. weekly schedule constraints, preferred workouts) |
-| `golden_thread_validator` | Audit criteria (e.g. race-specific taper guidelines) |
+| `strategy_proposer` | Strategy Proposer |
+| `philosophy_validator` | Philosophy Validator |
+| `envelope_architect` | Envelope Architect (volume planner) |
+| `detailed_scheduler` | Detailed Scheduler (every week) |
+| `golden_thread_validator` | Golden Thread Validator |
 
 #### Example: course-aware strategy + scheduling constraints
 
@@ -125,8 +128,13 @@ This is useful when some context is only relevant to one stage of the pipeline.
   "strategy_proposer": [
     {
       "path": "docs/race_profile.md",
-      "description": "Target race course profile",
-      "note": "Hilly course — influences how much hill work goes into the strategy"
+      "description": "Target race course profile"
+    }
+  ],
+  "envelope_architect": [
+    {
+      "text": "Runner just finished a marathon 3 weeks ago. Start the first 3 weeks at 25–30% of peak mileage for recovery before building.",
+      "description": "Post-race recovery context"
     }
   ],
   "detailed_scheduler": [
@@ -194,11 +202,11 @@ poetry run marathon-planner my_config.json --docs my_docs.json
 poetry run marathon-planner my_config.json --docs my_docs.json
 ```
 
-`--context` and `--docs` can be combined; `--context` files are merged into `global_docs` on top of whatever `--docs` provides.
+`--context` and `--docs` can be combined; `--context` files are merged into `global_docs` on top of whatever `--docs` provides. All injected file contents are embedded verbatim in `00_input_documents.json` for auditing.
 
 ---
 
-### 4. Python API
+### 5. Python API
 
 ```python
 from marathon_planner.graph import run_pipeline
@@ -224,7 +232,7 @@ for workout in plan.workouts[:7]:
 
 ---
 
-### 5. Python API with documents
+### 6. Python API with documents
 
 ```python
 from marathon_planner.graph import run_pipeline
@@ -234,6 +242,9 @@ config = { ... }  # same as above
 documents = {
     "global_docs": [
         {"path": "docs/pfitzinger_notes.md", "description": "Pfitzinger training philosophy"}
+    ],
+    "envelope_architect": [
+        {"text": "Runner completed Boston 4 weeks ago. Begin with a 3-week recovery block at 25% of peak."}
     ],
     "strategy_proposer": [
         {"text": "The runner has completed 3 marathons. Prioritise race-specific fitness over base building."}
@@ -248,45 +259,23 @@ state = run_pipeline(config, documents_dict=documents)
 
 ---
 
-### 6. Inspecting intermediate outputs
+### 7. Inspecting intermediate outputs
 
 Every run produces a directory under `output/run_YYYYMMDD_HHMMSS/`:
 
 ```
 output/run_20260307_143022/
-├── 00_input_config.json          # Runner config
-├── 00_input_documents.json       # Documents config (if provided)
+├── 00_input_config.json          # Runner config (validated)
+├── 00_input_documents.json       # Documents with file contents embedded (if provided)
 ├── 01_candidate_strategies.json  # 3 strategies from Strategy Proposer
-├── 02_validated_strategies.json  # After Philosophy Validator
-├── 03_volume_envelopes.json      # Weekly mileage curves
-├── 04_approved_envelopes.json    # After Biomechanical Validator (with ACWR)
+├── 02_validated_strategies.json  # After Philosophy Validator (approved flag set)
+├── 03_volume_envelopes.json      # Weekly mileage curves (10% cap enforced)
+├── 04_approved_envelopes.json    # After Biomechanical Validator (ACWR values added)
 ├── 05_training_plan.json         # Day-by-day schedule
-├── 06_final_plan.json            # Audited final plan
-└── 99_full_state.json            # Complete pipeline state snapshot
+├── 06_final_plan.json            # Audited plan with audit_passed, audit_notes, failed_dates
+├── 99_full_state.json            # Complete pipeline state snapshot
+└── training_plan.md              # Human-readable plan (paces, weekly tables, audit status)
 ```
-
----
-
-## Document injection reference
-
-The `AgentDocuments` schema accepts the following keys.  Each value is a list of document objects.
-
-| Key | Agent it feeds |
-|---|---|
-| `global_docs` | All LLM-backed agents |
-| `strategy_proposer` | Strategy Proposer |
-| `philosophy_validator` | Philosophy Validator |
-| `detailed_scheduler` | Detailed Scheduler (every week) |
-| `golden_thread_validator` | Golden Thread Validator |
-
-Each document object requires exactly one of:
-
-| Field | Description |
-|---|---|
-| `"path"` | Path to a `.md` or `.txt` file on disk |
-| `"text"` | Inline string content |
-
-Optional: `"description"` — a label shown as a heading in the prompt.
 
 ---
 
@@ -296,7 +285,7 @@ Optional: `"description"` — a label shown as a heading in the prompt.
 poetry run pytest
 ```
 
-Tests mock all LLM calls so no API key is needed.
+Tests mock all LLM calls — no API key required.
 
 ---
 
@@ -315,3 +304,27 @@ Tests mock all LLM calls so no API key is needed.
 | `weekly_max_total_hours` | float | `10.0` | Max weekly training hours including strength |
 | `plan_start_date` | date | today | First day of the training plan |
 | `latest_results` | list | `[]` | Recent races: `[{"distance": "half_marathon", "time": "1:45:00"}]`. Required when `vdot` is not set. Valid distances: `1500m`, `mile`, `3k`, `5k`, `10k`, `half_marathon`, `marathon`. |
+
+---
+
+## Document injection reference
+
+The `AgentDocuments` schema accepts the following keys. Each value is a list of document objects.
+
+| Key | Agent it feeds |
+|---|---|
+| `global_docs` | All LLM-backed agents |
+| `strategy_proposer` | Strategy Proposer |
+| `philosophy_validator` | Philosophy Validator |
+| `envelope_architect` | Envelope Architect |
+| `detailed_scheduler` | Detailed Scheduler (injected every week) |
+| `golden_thread_validator` | Golden Thread Validator |
+
+Each document object requires exactly one of:
+
+| Field | Description |
+|---|---|
+| `"path"` | Path to a `.md` or `.txt` file on disk (content is read and embedded) |
+| `"text"` | Inline string content |
+
+Optional: `"description"` — a label shown as a heading in the agent's prompt.

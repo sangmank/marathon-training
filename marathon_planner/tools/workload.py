@@ -145,3 +145,58 @@ def add_cutback_weeks(weekly_miles: list[float], every_n: int = 4) -> list[float
     for i in range(every_n - 1, len(result), every_n):
         result[i] = round(result[i] * 0.80, 1)
     return result
+
+
+def enforce_weekly_increase_limit(
+    weekly_miles: list[float],
+    limit: float = 0.10,
+    peak_weekly_miles: float | None = None,
+) -> list[float]:
+    """Cap week-over-week increases at `limit`.
+
+    The cap only applies once a week's mileage exceeds half of the goal
+    `peak_weekly_miles`.  Below that threshold increases are uncapped so the
+    early build phase is not artificially slowed.  If `peak_weekly_miles` is
+    None the cap applies unconditionally (original behaviour).
+
+    After a down week or streak the cap is relative to the last pre-down-streak
+    week so that recovery from a cutback week isn't artificially constrained.
+
+    Args:
+        weekly_miles: Input mileage sequence.
+        limit: Maximum fractional increase per week (default 0.10 = 10%).
+        peak_weekly_miles: Goal peak mileage for the plan. Cap is active only
+            above peak_weekly_miles / 2. Pass None to always enforce the cap.
+
+    Returns:
+        New list with increases capped; decreases are never modified.
+    """
+    if len(weekly_miles) <= 1:
+        return list(weekly_miles)
+
+    threshold = (peak_weekly_miles / 2.0) if peak_weekly_miles is not None else None
+
+    result = [weekly_miles[0]]
+    last_non_down = weekly_miles[0]
+
+    for i in range(1, len(weekly_miles)):
+        prev = result[i - 1]
+        current = weekly_miles[i]
+        prev_was_down = i >= 2 and result[i - 1] < result[i - 2]
+
+        if current < prev:
+            # Down week — pass through uncapped; anchor last_non_down on the first drop
+            if not prev_was_down:
+                last_non_down = prev
+            result.append(round(current, 1))
+        else:
+            # Up or flat week — apply cap only above the threshold
+            if threshold is None or current > threshold:
+                reference = last_non_down if prev_was_down else prev
+                capped = min(current, round(reference * (1 + limit), 1))
+            else:
+                capped = round(current, 1)
+            result.append(capped)
+            last_non_down = capped
+
+    return result

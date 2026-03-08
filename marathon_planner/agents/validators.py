@@ -141,15 +141,34 @@ def biomechanical_validator(state: GraphState) -> GraphState:
 # ---------------------------------------------------------------------------
 
 _AUDIT_SYSTEM = """\
-You are a final quality auditor for marathon training plans. Check the plan against these criteria:
+You are a final quality auditor for endurance training plans. Check the plan against these criteria:
 1. Does the peak weekly mileage in the plan match the approved envelope peak?
-2. Are there at least 2 easy/rest days between any two hard days (Threshold/Interval/Long Run)?
+2. Is the hard-day spacing rule respected between any two hard days (Threshold/Interval/Tempo/Long Run)?
+   The rule: between two consecutive hard days there must be EITHER (a) at least 2 Easy days,
+   OR (b) at least 1 Rest day. One Easy day with no Rest is a violation.
 3. Is every Long Run placed on the preferred_long_run_day?
 4. Is the taper the correct duration (taper_weeks) and does mileage reduce progressively?
 5. Do pace targets in workouts match the runner's VDOT-derived training paces?
 
+CRITICAL — understanding the two VDOT values:
+- training_vdot: the runner's CURRENT fitness level, used to derive all training paces
+  (easy, threshold, interval, marathon_pace). Workout pace_targets must match THESE paces.
+- target_pace: the runner's GOAL finish time for the race. This may be more ambitious
+  than current fitness predicts. A gap between training_vdot and the implied goal VDOT
+  is NORMAL and EXPECTED — do NOT flag it as a violation.
+- Criterion 5 means: does each workout use the correct training pace for its type
+  (e.g. Easy runs at easy pace, Threshold at threshold pace)?
+  It does NOT mean: does the goal pace match training_vdot predictions.
+
+Additional pace notes:
+- Long Run pace_target is a progressive description "25% warmup at X, 50% steady at Y,
+  25% goal pace at Z" — this format is correct, do NOT flag it as a violation.
+- The "goal pace" segment of the Long Run uses target_pace, which may be faster than
+  training_vdot predicts. This is intentional and must NOT be flagged.
+- Race day workouts use target_pace — this is correct by definition.
+
 You will be given:
-- Runner config and VDOT paces
+- Runner config (training_vdot, target_pace, target_race_type) and VDOT training paces
 - Approved envelope: peak mileage and taper_weeks
 - Full weekly mileage summary (one row per week)
 - All hard sessions with their dates and day names
@@ -244,9 +263,11 @@ def golden_thread_validator(state: GraphState) -> GraphState:
     plan_summary = _build_audit_summary(plan, plan.weeks)
 
     user_msg = (
-        f"Runner: vdot={cfg.vdot}, preferred_long_run_day={cfg.preferred_long_run_day}, "
-        f"target_race_type={cfg.target_race_type}, race_date={cfg.race_date}\n"
-        f"VDOT paces: {json.dumps(paces)}\n"
+        f"Runner: training_vdot={cfg.vdot} (current fitness — determines training paces), "
+        f"target_pace={cfg.target_pace} (goal finish time — may exceed current VDOT prediction), "
+        f"target_race_type={cfg.target_race_type}, race_date={cfg.race_date}, "
+        f"preferred_long_run_day={cfg.preferred_long_run_day}\n"
+        f"VDOT training paces (derived from training_vdot={cfg.vdot}): {json.dumps(paces)}\n"
         f"Approved envelope: {envelope_info}\n\n"
         f"Plan summary:\n{plan_summary}\n\n"
         f"Audit the plan against all criteria."

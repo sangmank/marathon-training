@@ -112,6 +112,21 @@ def _velocity_from_vo2(vo2: float) -> float:
     return (-b + math.sqrt(discriminant)) / (2 * a)
 
 
+_RACE_DISTANCES_MILES: dict[str, float] = {
+    "5k": 3.1,
+    "10k": 6.2,
+    "half_marathon": 13.1,
+    "marathon": 26.2,
+}
+
+
+def target_pace_per_mile(target_pace_str: str, race_type: str) -> str:
+    """Convert a goal finish time (H:MM:SS) to per-mile pace for the given race type."""
+    total_seconds = time_str_to_seconds(target_pace_str)
+    miles = _RACE_DISTANCES_MILES.get(race_type, 26.2)
+    return seconds_to_pace_str(total_seconds / miles)
+
+
 def training_paces(vdot: float) -> dict[str, str]:
     """Return all training paces as human-readable strings."""
     return {

@@ -10,6 +10,7 @@ from datetime import datetime
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from marathon_planner.schemas.state import GraphState, VolumeEnvelope
+from marathon_planner.tools.workload import enforce_weekly_increase_limit
 
 
 _MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")
@@ -100,6 +101,12 @@ def envelope_architect(state: GraphState) -> GraphState:
     raw = raw.strip()
 
     data = json.loads(raw)
-    envelopes = [VolumeEnvelope(**item) for item in data]
+
+    peak_by_name = {s.name: s.peak_weekly_miles for s in approved}
+    envelopes = []
+    for item in data:
+        peak = peak_by_name.get(item["strategy_name"])
+        miles = enforce_weekly_increase_limit(item["weekly_miles"], peak_weekly_miles=peak)
+        envelopes.append(VolumeEnvelope(**{**item, "weekly_miles": miles}))
 
     return state.model_copy(update={"volume_envelopes": envelopes})

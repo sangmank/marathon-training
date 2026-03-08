@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from marathon_planner.schemas.state import DailyWorkout, GraphState, TrainingPlan, VolumeEnvelope
-from marathon_planner.tools.vdot import training_paces
+from marathon_planner.tools.vdot import target_pace_per_mile, training_paces
 
 _MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")
 
@@ -31,27 +31,71 @@ def _select_best_envelope(envelopes: list[VolumeEnvelope]) -> VolumeEnvelope | N
 
 
 _SCHEDULER_SYSTEM = """\
-You are a marathon training plan scheduler.
-Given a weekly mileage target and training paces, generate a 7-day workout schedule for ONE week.
+You are an endurance training plan scheduler.
+Given a weekly mileage target, training paces, and runner context, generate a 7-day workout schedule for ONE week.
 
 Definitions:
 - Hard days: Threshold, Interval, Tempo, Long Run
 - Easy days: Easy run, Rest, Strength (anything that is NOT a Hard day)
 
-Rules:
+═══════════════════════════════════════════════════
+NON-NEGOTIABLE RULES — these can never be overridden:
+═══════════════════════════════════════════════════
 1. Place the Long Run on the preferred_long_run_day.
-2. CRITICAL — hard-day spacing: there must be AT LEAST 2 easy days between any two Hard days.
-   Example of ILLEGAL schedule: Mon=Easy, Tue=Threshold, Wed=Easy, Thu=Interval (only 1 easy day gap).
-   Example of LEGAL schedule:   Mon=Easy, Tue=Threshold, Wed=Easy, Thu=Easy, Fri=Interval (2 easy days).
+2. CRITICAL — hard-day spacing: between any two Hard days there must be EITHER
+   (a) at least 2 Easy days, OR (b) at least 1 Rest day.
+   Examples — ILLEGAL:
+     Tue=Threshold, Wed=Easy, Thu=Interval   (1 Easy, no Rest — not enough)
+   Examples — LEGAL:
+     Tue=Threshold, Wed=Easy, Thu=Easy, Fri=Interval   (2 Easy days — OK)
+     Tue=Threshold, Wed=Rest, Thu=Interval              (1 Rest day — OK)
 3. If the previous week's tail is provided, apply rule 2 across the week boundary too.
-   Example: if the previous week ended Sun=Long Run, do NOT place a Hard day on Mon or Tue.
-4. Include at least one full Rest day per week.
-5. Distribute Easy runs to fill remaining mileage.
-6. Place Strength sessions on Easy or Rest days, never on Hard days.
-7. If the race_date falls within this week, that day must be workout_type "Rest" with 0 miles
+   Example: if the previous week ended Sun=Long Run, Mon must be Easy or Rest before
+   the next Hard day (which requires one more Easy day or a Rest day after it).
+4. If the race_date falls within this week, that day must be workout_type "Rest" with 0 miles
    (the race itself is added separately after scheduling — do not invent a race workout).
    Also schedule no Hard days in the 2 days before race_date.
+5. Honour the intensity_distribution: the fraction of hard sessions (Threshold/Interval/Tempo)
+   vs easy sessions must approximately match the given percentages across the week.
+6. In Taper weeks use only Easy runs and one moderate Long Run — no Threshold or Interval sessions.
+   In Cutback/Recovery weeks: no Interval sessions; at most one Threshold.
+7. Use the correct pace_target for each workout type from the provided training paces:
+   - Easy run        → use "easy" pace
+   - Threshold/Tempo → use "threshold" pace
+   - Interval        → use "interval" pace
+   - Marathon Race   → use "marathon_pace" pace
+   - Rest/Strength   → use "" (empty string)
+   - Long Run        → PROGRESSIVE structure, set pace_target to the long_run_phases string
+                       provided in the user message (copy it verbatim).
+                       Structure: first 25% at warmup pace, middle 50% at steady pace,
+                       final 25% at goal race pace.
+                       Write the description field to explain all three phases with distances.
 
+8. Interval session structure — choose rep format based on race type and plan phase:
+   Race type      | Base/Build phase          | Peak phase
+   5k             | 8–12 × 400m @ interval    | 6–8 × 600m @ interval
+   10k            | 6–8 × 800m @ interval     | 5–6 × 1000m @ interval
+   half_marathon  | 5–6 × 1000m @ interval    | 4–5 × 1200m @ interval
+   marathon       | 4–5 × 1200m @ interval    | 3–4 × 1600m @ interval (cruise intervals)
+   Always include: 1–2 mile warmup + 1 mile cooldown in the distance_miles total.
+   Recovery between reps: 60–90 sec jog for short reps (≤800m), 2 min jog for longer.
+   Write the full rep structure in the description field (e.g. "6×800m @ 7:10/mile w/ 90s jog recovery").
+   In Cutback/Recovery weeks: no Interval sessions (substitute an Easy run).
+
+═══════════════════════════════════════════════════
+CONFIGURABLE DEFAULTS — runner context below overrides these:
+═══════════════════════════════════════════════════
+D1. Include at least 1 full Rest day per week (runner may request more).
+D2. Distribute Easy runs to fill remaining mileage.
+D3. Place Strength sessions on Easy or Rest days, never on Hard days.
+
+IMPORTANT: If the "Additional Reference Documents" section below specifies any runner preferences
+(e.g. number of rest days, days to avoid, preferred workout types), those instructions OVERRIDE
+the configurable defaults above. Treat them as hard constraints, not suggestions.
+
+═══════════════════════════════════════════════════
+OUTPUT FORMAT
+═══════════════════════════════════════════════════
 Return a JSON array of exactly 7 objects, one per day of the week (starting Monday), with keys:
   date (ISO), day_of_week, workout_type, description, distance_miles, duration_minutes, pace_target, notes
 
@@ -91,14 +135,29 @@ def _apply_race_day(workouts: list[DailyWorkout], cfg: object) -> list[DailyWork
 _WEEK_MAX_ATTEMPTS = 3
 
 
+def _week_phase(week_idx: int, weekly_miles: list[float], taper_weeks: int) -> str:
+    """Return a human-readable phase label for the given week index."""
+    n = len(weekly_miles)
+    peak = max(weekly_miles)
+    if week_idx >= n - taper_weeks:
+        return "Taper"
+    if weekly_miles[week_idx] == peak:
+        return "Peak"
+    if week_idx > 0 and weekly_miles[week_idx] < weekly_miles[week_idx - 1]:
+        return "Cutback/Recovery"
+    return "Build"
+
+
 def _generate_week(
     llm: ChatGoogleGenerativeAI,
     week_num: int,
+    total_weeks: int,
     week_start: date,
     weekly_miles: float,
     strength_hours: float,
     paces: dict[str, str],
     cfg_dict: dict,
+    phase: str = "Build",
     extra_context: str = "",
     audit_feedback: str = "",
     prev_week_tail: list[DailyWorkout] | None = None,
@@ -119,16 +178,28 @@ def _generate_week(
             + "\n".join(tail_lines)
         )
 
+    intensity_dist = cfg_dict.get("intensity_distribution", {})
+    intensity_str = ", ".join(
+        f"{k}: {v:.0%}" for k, v in intensity_dist.items()
+    ) if intensity_dist else "not specified"
+
     base_user_msg = (
-        f"Week {week_num} schedule:\n"
+        f"Week {week_num} of {total_weeks} — Phase: {phase}\n"
+        f"Runner: age={cfg_dict['age']}, vdot={cfg_dict['vdot']}, "
+        f"injury_risk={cfg_dict['injury_risk_tolerance']}, "
+        f"race_type={cfg_dict['target_race_type']}\n"
+        f"Strategy: {cfg_dict['strategy_name']} — intensity distribution: {intensity_str}\n\n"
         f"- Target weekly miles: {weekly_miles}\n"
         f"- Strength hours this week: {strength_hours}h\n"
         f"- Training paces: {json.dumps(paces)}\n"
+        f"- Long Run pace structure (copy verbatim into pace_target): {cfg_dict['long_run_phases']}\n"
         f"- Preferred long run day: {cfg_dict['preferred_long_run_day']}\n"
         f"- Max weekly hours: {cfg_dict['weekly_max_total_hours']}\n"
         f"- Race date: {cfg_dict['race_date']}\n"
         f"- Dates (day_of_week, ISO date): {date_day_pairs}"
         f"{tail_context}\n\n"
+        f"Remember: any runner-specific constraints in the system prompt's Additional Reference "
+        f"Documents override the defaults. Apply them strictly.\n\n"
         f"Generate the 7-day schedule."
     )
 
@@ -190,7 +261,13 @@ def _generate_week(
 
 
 def _failed_week_indices(failed_dates: list[str], plan_start_date: date, weeks: int) -> set[int]:
-    """Return the set of week indices (0-based) that contain at least one failed date."""
+    """Return the set of week indices (0-based) that contain at least one failed date.
+
+    Dates that fall exactly one week past the plan end (e.g. race day landing just
+    after the last generated week) are clamped to the last week so they still trigger
+    targeted re-planning.  Dates further out of range, or unparseable strings, are
+    logged and skipped.
+    """
     indices: set[int] = set()
     for d in failed_dates:
         try:
@@ -198,8 +275,26 @@ def _failed_week_indices(failed_dates: list[str], plan_start_date: date, weeks: 
             idx = delta // 7
             if 0 <= idx < weeks:
                 indices.add(idx)
-        except ValueError:
-            pass
+            elif idx == weeks:
+                # Race day (or similar) falls just past the last generated week —
+                # clamp to the final week so it gets re-planned.
+                indices.add(weeks - 1)
+                print(
+                    f"  [targeted-retry] {d} maps to week {idx + 1} (past plan end) "
+                    f"— clamping to week {weeks}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  [targeted-retry] {d} maps to week idx={idx}, "
+                    f"out of plan range [0, {weeks}) — skipping",
+                    flush=True,
+                )
+        except ValueError as exc:
+            print(
+                f"  [targeted-retry] could not parse failed date {d!r}: {exc} — skipping",
+                flush=True,
+            )
     return indices
 
 
@@ -251,10 +346,31 @@ def detailed_scheduler(state: GraphState) -> GraphState:
 
     paces = training_paces(cfg.vdot)
     llm = _get_llm()
+
+    # Look up the selected strategy for intensity distribution and taper length
+    strategy_lookup = {s.name: s for s in state.validated_strategies}
+    strategy = strategy_lookup.get(best.strategy_name)
+    intensity_distribution = strategy.intensity_distribution if strategy else {}
+    taper_weeks = strategy.taper_weeks if strategy else 3
+
+    goal_pace = target_pace_per_mile(cfg.target_pace, cfg.target_race_type)
+    long_run_phases = (
+        f"25% warmup at {paces['easy']}, "
+        f"50% steady at {paces['marathon_pace']}, "
+        f"25% goal pace at {goal_pace}"
+    )
+
     cfg_dict = {
         "preferred_long_run_day": cfg.preferred_long_run_day,
         "weekly_max_total_hours": cfg.weekly_max_total_hours,
         "race_date": cfg.race_date.isoformat(),
+        "age": cfg.age,
+        "vdot": cfg.vdot,
+        "injury_risk_tolerance": cfg.injury_risk_tolerance,
+        "target_race_type": cfg.target_race_type,
+        "strategy_name": best.strategy_name,
+        "intensity_distribution": intensity_distribution,
+        "long_run_phases": long_run_phases,
     }
     extra_context = ""
     if state.agent_documents:
@@ -276,20 +392,31 @@ def detailed_scheduler(state: GraphState) -> GraphState:
             # Keep existing workouts for this week unchanged
             week_workouts = existing_by_week.get(week_idx, [])
         else:
-            weekly_miles = best.weekly_miles[week_idx]
+            weekly_miles_val = best.weekly_miles[week_idx]
             strength_hours = (
                 best.weekly_strength_hours[week_idx]
                 if week_idx < len(best.weekly_strength_hours)
                 else 0.5
             )
+            phase = _week_phase(week_idx, best.weekly_miles, taper_weeks)
+
+            # In race week, subtract the race distance so the LLM schedules only
+            # the remaining training miles — _apply_race_day adds race miles after.
+            week_end = week_start + timedelta(days=6)
+            race_this_week = week_start <= cfg.race_date <= week_end
+            race_miles = _RACE_DISTANCES.get(cfg.target_race_type, 0.0) if race_this_week else 0.0
+            training_miles = max(0.0, round(weekly_miles_val - race_miles, 1))
+
             week_workouts = _generate_week(
                 llm=llm,
                 week_num=week_idx + 1,
+                total_weeks=weeks,
                 week_start=week_start,
-                weekly_miles=weekly_miles,
+                weekly_miles=training_miles,
                 strength_hours=strength_hours,
                 paces=paces,
                 cfg_dict=cfg_dict,
+                phase=phase,
                 extra_context=extra_context,
                 audit_feedback=audit_feedback,
                 prev_week_tail=prev_week_tail,

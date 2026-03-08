@@ -7,6 +7,7 @@ from marathon_planner.tools.workload import (
     build_volume_envelope,
     check_acwr_safety,
     compute_acwr,
+    enforce_weekly_increase_limit,
 )
 
 
@@ -86,3 +87,114 @@ class TestAddCutbackWeeks:
         result = add_cutback_weeks(miles, every_n=4)
         assert result[0] == 40.0
         assert result[1] == 40.0
+
+
+class TestEnforceWeeklyIncreaseLimit:
+    def test_single_week_returned_unchanged(self):
+        # Arrange
+        miles = [30.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles)
+        # Assert
+        assert result == [30.0]
+
+    def test_increase_within_limit_not_capped(self):
+        # Arrange: 10% increase exactly — should pass through
+        miles = [30.0, 33.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10)
+        # Assert
+        assert result[1] == pytest.approx(33.0)
+
+    def test_increase_above_limit_is_capped(self):
+        # Arrange: 20% jump — should be capped at 10%
+        miles = [30.0, 36.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10)
+        # Assert
+        assert result[1] == pytest.approx(33.0)
+
+    def test_decrease_is_never_capped(self):
+        # Arrange: down week
+        miles = [40.0, 30.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles)
+        # Assert
+        assert result[1] == pytest.approx(30.0)
+
+    def test_post_down_week_cap_uses_pre_down_reference(self):
+        # Arrange: build, then down week, then big jump up
+        # Without exception: cap = 28 * 1.10 = 30.8
+        # With exception: cap = 36.3 * 1.10 = 39.9
+        miles = [30.0, 33.0, 36.3, 28.0, 50.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10)
+        # Assert: week 4 capped at 36.3 * 1.10 = 39.9, not 28 * 1.10
+        assert result[4] == pytest.approx(39.9)
+
+    def test_post_down_streak_cap_uses_pre_streak_reference(self):
+        # Arrange: build, two consecutive down weeks, then big jump
+        # Pre-streak reference = 36.3; cap = 36.3 * 1.10 = 39.9
+        miles = [30.0, 33.0, 36.3, 28.0, 22.0, 50.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10)
+        # Assert: week 5 capped at pre-streak 36.3 * 1.10, not 22 * 1.10
+        assert result[5] == pytest.approx(39.9)
+
+    def test_normal_build_after_up_week_uses_prev_as_reference(self):
+        # Arrange: two consecutive up weeks, second capped relative to first
+        miles = [30.0, 33.0, 50.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10)
+        # Assert: week 2 capped at 33 * 1.10 = 36.3
+        assert result[2] == pytest.approx(36.3)
+
+    def test_output_length_matches_input(self):
+        # Arrange
+        miles = [30.0, 40.0, 25.0, 50.0, 35.0, 60.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles)
+        # Assert
+        assert len(result) == len(miles)
+
+    def test_consecutive_down_weeks_second_does_not_change_anchor(self):
+        # Arrange: three down weeks; pre-streak anchor set on first drop
+        miles = [40.0, 30.0, 20.0, 10.0, 50.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10)
+        # Assert: after 3 down weeks anchor = 40.0, cap = 40.0 * 1.10 = 44.0
+        assert result[4] == pytest.approx(44.0)
+
+    def test_below_half_peak_increase_not_capped(self):
+        # Arrange: peak=60, threshold=30; week jumps from 20 to 28 (40% increase)
+        # 28 <= 30, so cap should NOT apply
+        miles = [20.0, 28.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10, peak_weekly_miles=60.0)
+        # Assert: 28 passes through uncapped
+        assert result[1] == pytest.approx(28.0)
+
+    def test_above_half_peak_increase_is_capped(self):
+        # Arrange: peak=60, threshold=30; week jumps from 30 to 45 (50% increase)
+        # 45 > 30, so cap applies: 30 * 1.10 = 33
+        miles = [30.0, 45.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10, peak_weekly_miles=60.0)
+        # Assert: capped at 33
+        assert result[1] == pytest.approx(33.0)
+
+    def test_exactly_at_half_peak_not_capped(self):
+        # Arrange: peak=60, threshold=30; current == 30 exactly (not strictly above)
+        miles = [20.0, 30.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10, peak_weekly_miles=60.0)
+        # Assert: 30 == threshold, cap does NOT apply
+        assert result[1] == pytest.approx(30.0)
+
+    def test_no_peak_always_caps(self):
+        # Arrange: peak_weekly_miles=None → cap always active
+        miles = [30.0, 60.0]
+        # Act
+        result = enforce_weekly_increase_limit(miles, limit=0.10, peak_weekly_miles=None)
+        # Assert: capped at 33
+        assert result[1] == pytest.approx(33.0)

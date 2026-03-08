@@ -221,7 +221,18 @@ class TestFailedWeekIndices:
 
         assert result == set()
 
-    def test_date_beyond_plan_end_is_ignored(self, cfg):
+    def test_date_one_week_past_plan_end_clamped_to_last_week(self, cfg):
+        # Arrange: date lands exactly in week index == WEEKS (one past the last)
+        # This happens when the race date is plan_start + weeks*7 days.
+        # The fix clamps it to the last week (WEEKS - 1) so targeted re-planning fires.
+        from marathon_planner.agents.detailed_scheduler import _failed_week_indices
+        one_past = (START_DATE + timedelta(weeks=WEEKS)).isoformat()
+
+        result = _failed_week_indices([one_past], cfg.plan_start_date, WEEKS)
+
+        assert result == {WEEKS - 1}
+
+    def test_date_two_or_more_weeks_past_plan_end_is_ignored(self, cfg):
         from marathon_planner.agents.detailed_scheduler import _failed_week_indices
         beyond_end = (START_DATE + timedelta(weeks=WEEKS + 1)).isoformat()
 
