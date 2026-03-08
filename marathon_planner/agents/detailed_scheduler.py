@@ -87,7 +87,16 @@ CONFIGURABLE DEFAULTS — runner context below overrides these:
 ═══════════════════════════════════════════════════
 D1. Include at least 1 full Rest day per week (runner may request more).
 D2. Distribute Easy runs to fill remaining mileage.
-D3. Place Strength sessions on Easy or Rest days, never on Hard days.
+D3. Strength training scheduling — "Hard Days Hard, Easy Days Easy":
+    - Schedule strength on the SAME day as Interval or Tempo/Threshold runs, NOT on easy or rest days.
+    - Always run first, then lift (so running form is not compromised by prior muscle fatigue).
+    - Target 2–3 strength sessions per week, ~30 minutes each.
+    - Do NOT create standalone Strength-only days. Instead, append strength to a hard run day:
+        keep workout_type as "Interval" / "Threshold" / "Tempo" (so hard-day detection still works),
+        and note the strength session in the description and notes fields.
+      Example description: "6×800m @ 7:10/mile, then 30min strength (compound lifts)"
+      Example notes: "Run first. Strength: squats, deadlifts, single-leg work. ~30min."
+    - In Taper weeks reduce to 1 strength session, lighter load.
 
 IMPORTANT: If the "Additional Reference Documents" section below specifies any runner preferences
 (e.g. number of rest days, days to avoid, preferred workout types), those instructions OVERRIDE
